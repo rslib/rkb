@@ -1026,6 +1026,164 @@ fn a_similar_lesson_in_another_project_names_widen() {
     assert!(notes.iter().any(|n| !n.contains("rkb widen")), "the same claim in the same project keeps the plain note: {notes:?}");
 }
 
+/// One `rkb` command run from `dir`, as `--format json`. A widen runs once, so this never runs twice.
+fn json_in(env: &Env, dir: &Path, args: &[&str]) -> (serde_json::Value, Option<i32>) {
+    let mut c = env.cmd(env!("CARGO_BIN_EXE_rkb"));
+    c.current_dir(dir);
+    let mut all = args.to_vec();
+    all.extend(["--format", "json"]);
+    let o = rkb_with(c, &all, "");
+    (serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("not json: {}", stdout(&o))), o.status.code())
+}
+
+/// A zsh lesson of a project, with `when.project` when `project` is given.
+fn zsh_lesson(id: &str, title: &str, project: Option<&str>) -> String {
+    let when = project.map(|p| format!("when:\n  project: {p}\n")).unwrap_or_default();
+    format!(
+        "---\nschema: 1\nid: {id}\ntype: pitfall\nstatus: active\nverified: 2026-09-26\nverified_how: read\n{when}tags:\n  - zsh\n---\n\n# {title}\n\n## Symptom\nA path with a space splits into two words.\n\n## Cause\nThe variable is not quoted.\n\n## Fix\nQuote the variable.\n\n## Evidence\nIt worked.\n"
+    )
+}
+
+/// A knowledge base with two projects, a lesson of `rgit`, and a checkout of `skills` to run from.
+fn two_projects() -> (Env, PathBuf) {
+    let env = kb_with_topics();
+    with_project(&env, "rgit", "github.com/example/rgit");
+    with_project(&env, "skills", "github.com/example/skills");
+    env.write("projects/rgit/zsh/a.md", &zsh_lesson("7f3a9c2b41", "Quote variables in zsh arrays", Some("rgit")));
+    env.git(&["add", "-A"]);
+    assert!(env.git(&["commit", "-q", "-m", "add: rgit"]).status.success());
+    let skills = repo_named(&env, "skills", "git@github.com:example/skills.git");
+    (env, skills)
+}
+
+/// The `scope.jsonl` lines of this machine's state.
+fn scope_lines(env: &Env) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(env.dir.path().join("state/rkb/scope.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+#[test]
+fn widen_moves_a_project_lesson_to_general() {
+    let (env, here) = two_projects();
+    let (v, code) = json_in(&env, &here, &["widen", "7f3a9c2b41", "--reason", "same zsh error here"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["path"], "general/zsh/a.md", "{v}");
+    let text = front(&env, "general/zsh/a.md");
+    assert!(!text.contains("when:"), "no scope is left: {text}");
+    assert!(text.contains("id: 7f3a9c2b41"), "the id stays: {text}");
+    assert!(
+        text.contains("widened:\n    date: ") && text.contains("from: rgit") && text.contains("by: skills"),
+        "the second project is recorded: {text}"
+    );
+    assert!(!env.kb().join("projects/rgit/zsh/a.md").exists(), "the old file is gone");
+    assert_eq!(head_subject(&env), "widen(general/zsh): Quote variables in zsh arrays [7f3a9c2b41]");
+    assert!(env.rkb(&["lint"]).status.success(), "lint passes");
+    assert_eq!(stdout(&env.git(&["status", "--porcelain"])).trim(), "", "one commit");
+    let lines = scope_lines(&env);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        (lines[0]["event"].as_str(), lines[0]["project"].as_str(), lines[0]["confirming"].as_str()),
+        (Some("widened"), Some("rgit"), Some("skills")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn widen_from_its_own_project_is_refused() {
+    let (env, _) = two_projects();
+    let own = repo_named(&env, "rgit", "git@github.com:example/rgit.git");
+    let before = commit_count(&env);
+    let (v, code) = json_in(&env, &own, &["widen", "7f3a9c2b41", "--reason", "it holds here"]);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["code"], "refused");
+    assert!(v["error"]["fix"].as_str().unwrap().contains("from another project"), "{v}");
+    assert!(env.kb().join("projects/rgit/zsh/a.md").exists(), "nothing moved");
+    assert_eq!(stdout(&env.git(&["status", "--porcelain"])).trim(), "", "nothing was written");
+    assert_eq!(commit_count(&env), before);
+}
+
+#[test]
+fn widen_without_a_project_here_is_refused() {
+    let (env, _) = two_projects();
+    let outside = env.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    let (v, code) = json_in(&env, &outside, &["widen", "7f3a9c2b41", "--reason", "it holds here"]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(v["error"]["fix"].as_str().unwrap().contains("from another project"), "{v}");
+    assert!(env.kb().join("projects/rgit/zsh/a.md").exists(), "nothing moved");
+}
+
+#[test]
+fn widen_takes_a_folder_only_project_lesson() {
+    let (env, here) = two_projects();
+    env.write("projects/rgit/zsh/b.md", &zsh_lesson("7f3a9c2b42", "Set the zsh option before the glob", None));
+    env.git(&["add", "-A"]);
+    assert!(env.git(&["commit", "-q", "-m", "add: b"]).status.success());
+    let (v, code) = json_in(&env, &here, &["widen", "7f3a9c2b42", "--reason", "same here"]);
+    assert_eq!(code, Some(0), "{v}");
+    let text = front(&env, "general/zsh/b.md");
+    assert!(text.contains("from: rgit") && text.contains("by: skills"), "the folder names the project: {text}");
+    assert!(env.rkb(&["lint"]).status.success(), "lint passes");
+}
+
+#[test]
+fn widen_suffixes_a_taken_name() {
+    let (env, here) = two_projects();
+    env.write("general/zsh/a.md", &zsh_lesson("7f3a9c2b43", "Another zsh note", None));
+    env.git(&["add", "-A"]);
+    assert!(env.git(&["commit", "-q", "-m", "add: general zsh"]).status.success());
+    let (v, code) = json_in(&env, &here, &["widen", "7f3a9c2b41", "--reason", "same here"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["path"], "general/zsh/a-2.md", "{v}");
+    assert!(front(&env, "general/zsh/a.md").contains("7f3a9c2b43"), "the taken name is kept");
+    assert!(env.rkb(&["lint"]).status.success(), "lint passes");
+}
+
+#[test]
+fn widen_help_names_an_example_and_a_general_lesson_is_refused() {
+    let env = kb_with_topics();
+    let help = stdout(&env.rkb(&["widen", "--help"]));
+    assert!(help.contains("Example:\n  rkb widen"), "{help}");
+    assert!(help.contains("another project") || help.contains("general/"), "{help}");
+    let v = add_ok(&env, "zsh", &lesson_with("Quote variables in zsh arrays"));
+    let (v, code) = env.json(&["widen", v["id"].as_str().unwrap(), "--reason", "it holds here"], "");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["code"], "refused");
+    assert!(v["error"]["fix"].as_str().unwrap().contains("rkb move"), "a general lesson takes widen's fix: {v}");
+}
+
+#[test]
+fn worked_in_another_project_widens_the_lesson() {
+    let (env, here) = two_projects();
+    let (v, code) = json_in(&env, &here, &["used", "7f3a9c2b41", "--worked"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["result"], "worked");
+    assert_eq!(v["widen"]["path"], "general/zsh/a.md", "the result says the lesson widened: {v}");
+    assert!(env.kb().join("general/zsh/a.md").exists());
+    let worked: Vec<_> = usage_records(&env).into_iter().filter(|r| r["event"] == "worked").collect();
+    assert_eq!(worked.len(), 1);
+    assert_eq!(head_subject(&env), "widen(general/zsh): Quote variables in zsh arrays [7f3a9c2b41]");
+    assert_eq!(stdout(&env.git(&["status", "--porcelain"])).trim(), "", "the worked line rides in the widen commit");
+    let text = front(&env, "general/zsh/a.md");
+    assert!(text.contains("reason: worked in skills"), "the reason is the second project: {text}");
+}
+
+#[test]
+fn worked_in_its_own_project_records_only() {
+    let (env, _) = two_projects();
+    let own = repo_named(&env, "rgit", "git@github.com:example/rgit.git");
+    let before = commit_count(&env);
+    let (v, code) = json_in(&env, &own, &["used", "7f3a9c2b41", "--worked"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!((v["status"].as_str(), v.get("widen")), (Some("recorded"), None), "{v}");
+    assert!(env.kb().join("projects/rgit/zsh/a.md").exists(), "no move");
+    assert_eq!(commit_count(&env), before, "no commit: the usage file waits for the next write");
+    assert_eq!(usage_records(&env).into_iter().filter(|r| r["event"] == "worked").count(), 1);
+}
+
 #[test]
 fn looser_label_needs_user() {
     let env = kb_with_topics();

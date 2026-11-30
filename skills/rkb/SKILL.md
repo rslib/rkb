@@ -32,6 +32,9 @@ Run `rkb doctor` when something looks wrong, and run or show each `fix` line.
   Check an `unknown` lesson before you rely on it (run its `Check` or ask the user).
   `--all` shows lessons that do not apply here.
 - A `relevance` says the lesson is about your problem, never that it is true.
+- Search can print an `In another project:` section.
+  Those lessons hold in another project and may still hold here.
+  Read one, and when it holds here run `rkb used <id> --worked` or `rkb widen <id> --reason "<how it holds here>"`.
 
 ## Lessons in your context
 
@@ -47,6 +50,11 @@ Each time you act on a lesson, report the outcome with `rkb used` or `rkb_used`.
 - `rkb used <id> --failed --reason "<why>"` when it did not.
   This also flags the lesson.
 - `rkb used <id> --irrelevant --reason "<why>"` when the lesson does not fit the problem.
+
+A lesson that works in a second project widens out of its first one.
+`rkb used <id> --worked` from a folder of another project does that in one step.
+Run `rkb widen <id> --reason "<how it holds here>"` to widen with no use report.
+rkb refuses a widen from the lesson's own project, so run it from the second one.
 
 Search can also list inbox items: notes and session parts that are not lessons yet.
 
@@ -88,9 +96,10 @@ rkb checks it, places it and commits it.
 - Evidence that shows the claim is true, such as the key lines of the error and the command that fixed it.
   Never paste a raw log.
 - A `when` that says where the claim holds, such as one project, one system or a version range.
-- Decide the scope from the claim, not from where you learned it.
-  A claim about the code or conventions of one project gets `when: project: <name>`.
-  A `general/` lesson must read correctly for someone who never saw that project.
+- rkb scopes a new lesson to the project of the folder you write in, unless its `when` names a project or a system.
+  So the lesson teaches that project only.
+  A second project widens it later with `rkb widen`.
+- A `general/` lesson must read correctly for someone who never saw that project.
 - Keep every fact needed to trust and reproduce the lesson.
 
 Do not save these:

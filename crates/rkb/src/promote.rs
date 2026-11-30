@@ -106,7 +106,7 @@ fn item_env(env: &Env, item: &distill::Item) -> Env {
         lint: LintEnv { user: env.lint.user.clone(), home: env.lint.home.clone() },
         state: env.state.clone(),
         colored: env.colored,
-        place: place.or_else(|| env.place.clone()),
+        place,
     }
 }
 

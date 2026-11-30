@@ -346,6 +346,14 @@ enum Cmd {
         /// The topic folder, such as general/build or projects/dftracer/cmake.
         folder: String,
     },
+    /// Take a lesson out of its project into `general/<topic>`, because a second project confirmed it.
+    #[command(after_help = "Example:\n  rkb widen 7f3a9c2b41 --reason \"same zsh error here\"")]
+    Widen {
+        id: String,
+        /// Why the lesson holds in this project too. Kept in `meta.widened`.
+        #[arg(long)]
+        reason: String,
+    },
     /// Rename a lesson file (and its assets folder) in place and rewrite every link to it.
     #[command(after_help = "Example:\n  rkb rename 7f3a9c2b41 cmake-needs-hdf5-root")]
     Rename {
@@ -772,6 +780,8 @@ fn run(cmd: Option<Cmd>, format: Format, hints: &rkb_core::matching::Hints, with
             Cmd::Context
                 | Cmd::Doctor { .. }
                 | Cmd::Add { .. }
+                | Cmd::Used { .. }
+                | Cmd::Widen { .. }
                 | Cmd::Show { .. }
                 | Cmd::Search { .. }
                 | Cmd::Approve { .. }
@@ -906,6 +916,7 @@ fn run(cmd: Option<Cmd>, format: Format, hints: &rkb_core::matching::Hints, with
         Cmd::Supersede { id, by, reason } => writes::lifecycle(&env, rkb_core::request::Action::Supersede { id, by, reason }),
         Cmd::Archive { target, reason } => writes::lifecycle(&env, rkb_core::request::Action::Archive { target, reason }),
         Cmd::Move { id, folder } => writes::lifecycle(&env, rkb_core::request::Action::Move { id, folder }),
+        Cmd::Widen { id, reason } => writes::lifecycle(&env, rkb_core::request::Action::Widen { id, reason }),
         Cmd::Rename { id, slug } => writes::lifecycle(&env, rkb_core::request::Action::Rename { id, slug }),
         Cmd::Approve { id, kind } => {
             kb::open(&root)?;

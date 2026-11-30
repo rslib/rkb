@@ -101,6 +101,7 @@ pub fn run(root: &Path, place: &Place, state_dir: &Path, config_dir: &Path, env:
     out.push(extra_kbs_check(root, config_dir));
     out.push(observer_check(config_dir, state_dir));
     out.extend(triage_check(state_dir));
+    out.push(scope_check(state_dir));
     out.push(schedule_check(state_dir));
     out.extend(recall_check(root, state_dir));
     for (session, g) in crate::write::graces(state_dir) {
@@ -472,6 +473,32 @@ pub fn triage_check(state_dir: &Path) -> Option<Check> {
     Some(check("triage", Level::Ok, detail, None))
 }
 
+/// Narrowed and widened counts of the last 30 days, from `scope.jsonl`. A warning when lessons narrow
+/// and none widen, since then the widen rule does not fire and lessons stay in their first project.
+pub fn scope_check(state_dir: &Path) -> Check {
+    let since = crate::request::now().saturating_sub(30 * 86400);
+    let text = std::fs::read_to_string(state_dir.join(crate::write::SCOPE_LOG)).unwrap_or_default();
+    let mut counts = [0usize; 2];
+    let recent = |t: &str| t.parse::<jiff::Timestamp>().is_ok_and(|t| t.as_second() >= since as i64);
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if !v["time"].as_str().is_some_and(recent) {
+            continue;
+        }
+        match v["event"].as_str() {
+            Some("narrowed") => counts[0] += 1,
+            Some("widened") => counts[1] += 1,
+            _ => {}
+        }
+    }
+    let detail = format!("{} narrowed, {} widened in 30 days", counts[0], counts[1]);
+    if counts[0] >= 10 && counts[1] == 0 {
+        let fix = "the widen rule did not fire; check that agents open the lessons from other projects that `rkb search` lists, then run `rkb widen <id> --reason <text>` from a second project";
+        return check("scope", Level::Warn, detail, Some(fix.into()));
+    }
+    check("scope", Level::Ok, detail, None)
+}
+
 /// The agent sink in force: what agents may read and where the rule came from. A machine config
 /// that fails closed is a failing check with a fix, so a blind server does not go unnoticed.
 pub fn agent_sink_check(root: &Path, config_dir: &Path) -> Check {
@@ -668,6 +695,33 @@ mod tests {
         let c = tier_check(root).unwrap();
         assert_eq!(c.name, "tiers");
         assert_eq!(c.detail, "600 candidate, 115 proven, 15 archive");
+    }
+
+    #[test]
+    fn scope_check_counts_narrowed_and_widened() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let c = scope_check(state);
+        assert_eq!((c.level, c.detail.as_str()), (Level::Ok, "0 narrowed, 0 widened in 30 days"), "no file yet: {c:?}");
+        let now = jiff::Timestamp::now().to_string();
+        let old = jiff::Timestamp::from_second(now.parse::<jiff::Timestamp>().unwrap().as_second() - 40 * 86400).unwrap();
+        let line = |event: &str, time: &str| format!("{{\"time\":\"{time}\",\"id\":\"a\",\"event\":\"{event}\",\"project\":\"p\"}}\n");
+        let mut log: String = (0..25).map(|_| line("narrowed", &now)).collect();
+        log.extend((0..3).map(|_| line("widened", &now)));
+        log.push_str(&line("narrowed", &old.to_string()));
+        std::fs::write(state.join(crate::write::SCOPE_LOG), &log).unwrap();
+        let c = scope_check(state);
+        assert_eq!(
+            (c.level, c.detail.as_str()),
+            (Level::Ok, "25 narrowed, 3 widened in 30 days"),
+            "a line older than 30 days is out: {c:?}"
+        );
+        let mut log: String = (0..12).map(|_| line("narrowed", &now)).collect();
+        log.push_str(&line("widened", &old.to_string()));
+        std::fs::write(state.join(crate::write::SCOPE_LOG), &log).unwrap();
+        let c = scope_check(state);
+        assert_eq!((c.level, c.detail.as_str()), (Level::Warn, "12 narrowed, 0 widened in 30 days"), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains("the widen rule did not fire") && c.fix.as_deref().unwrap().contains("rkb widen"));
     }
 
     #[test]

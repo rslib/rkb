@@ -57,6 +57,11 @@ pub enum Action {
         id: String,
         folder: String,
     },
+    /// Take a lesson out of its project, into `general/<topic>`, because a second project confirmed it.
+    Widen {
+        id: String,
+        reason: String,
+    },
     Rename {
         id: String,
         slug: String,

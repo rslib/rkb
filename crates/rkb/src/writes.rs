@@ -329,6 +329,7 @@ pub fn lifecycle(env: &Env, action: Action) -> Result<Output, CliError> {
     kb::open(&env.root)?;
     let target = match &action {
         Action::Supersede { id, .. } | Action::Move { id, .. } | Action::Rename { id, .. } | Action::Unarchive { id } => Some(id),
+        Action::Widen { id, .. } => Some(id),
         Action::Archive { target, .. } => Some(target),
         _ => None,
     };
@@ -390,6 +391,11 @@ pub fn used(env: &Env, id: String, result: &str, reason: Option<String>, session
     usage::record(&env.root, &config, &env.state, &usage::now(&id, result, session.clone(), reason.clone()))?;
     let mut data = json!({ "status": "recorded", "id": id, "result": result, "session": session });
     let mut human = format!("Recorded: {id} {result}");
+    // A lesson that worked in a second project widens, so it reaches both. The record is already
+    // written, so a widen that cannot run only adds a note.
+    if result == "worked" && !extra {
+        widen_after_use(env, &id, &mut data, &mut human);
+    }
     // The report is already recorded, so a failed query edit only adds a note.
     if result == "worked"
         && !extra
@@ -418,6 +424,27 @@ pub fn used(env: &Env, id: String, result: &str, reason: Option<String>, session
         data["demote"] = archived.data;
     }
     Ok(Output { data, human, exit: 0, raw: false })
+}
+
+/// Widens a lesson that worked in another project, adding the result or the reason it did not run.
+/// The use record is already written, so this never fails the command.
+fn widen_after_use(env: &Env, id: &str, data: &mut Value, human: &mut String) {
+    let run = || -> Result<Option<Output>, CliError> {
+        let Some(reason) = write::used_widen(&env.root, id, env.place.as_ref())? else { return Ok(None) };
+        let action = Action::Widen { id: id.to_string(), reason };
+        Ok(Some(outcome(env, write::apply(&env.ctx(), &action, &[])?)?))
+    };
+    match run() {
+        Ok(Some(out)) => {
+            human.push_str(&format!("\n{}", out.human));
+            data["widen"] = out.data;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            human.push_str(&format!("\nnote: the lesson was not widened: {}", e.message));
+            data["widen"] = json!({ "status": "skipped", "reason": e.message });
+        }
+    }
 }
 
 /// The demote reason for `id` on the records after its last restoration, or `None` when it stays. A

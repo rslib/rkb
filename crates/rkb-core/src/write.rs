@@ -143,6 +143,17 @@ fn plain_yaml_string(s: &str) -> bool {
     serde_norway::to_string(s).is_ok_and(|out| out.trim_end() == s)
 }
 
+/// The first of `<folder>/<slug>.md`, `<folder>/<slug>-2.md` and so on that the knowledge base has free.
+fn free_path(snap: &Snapshot, root: &Path, folder: &str, slug: &str) -> String {
+    let mut path = format!("{folder}/{slug}.md");
+    let mut n = 2;
+    while snap.files.contains_key(&path) || root.join(&path).exists() {
+        path = format!("{folder}/{slug}-{n}.md");
+        n += 1;
+    }
+    path
+}
+
 /// The first 12 hex characters of the SHA-256 of a file, as `rkb show` prints it.
 pub fn content_hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().take(6).map(|x| format!("{x:02x}")).collect()
@@ -476,8 +487,9 @@ pub fn apply(ctx: &Ctx, action: &Action, approved: &[Decision]) -> Result<Outcom
         Action::Archive { target, reason } => archive(ctx, &snap, action, approved, target, reason)?,
         Action::Unarchive { id } => unarchive(&snap, id)?,
         Action::Label { folder, key, value } => label(ctx, &kb, &snap, action, approved, folder, key, value.as_deref())?,
-        Action::Move { id, folder } => return saved(ctx, relocate(ctx, snap, approved, id, Some(folder), None)?),
-        Action::Rename { id, slug } => return saved(ctx, relocate(ctx, snap, approved, id, None, Some(slug))?),
+        Action::Move { id, folder } => return saved(ctx, relocate(ctx, snap, approved, id, Some(folder), None, None)?),
+        Action::Rename { id, slug } => return saved(ctx, relocate(ctx, snap, approved, id, None, Some(slug), None)?),
+        Action::Widen { id, reason } => return saved(ctx, widen(ctx, snap, approved, id, reason)?),
         Action::BreakLock { .. }
         | Action::Install { .. }
         | Action::Import { .. }
@@ -530,7 +542,7 @@ fn burst_limit(kb: &KbConfig) -> i64 {
     kb.writes.as_ref().and_then(|t| t.get("burst")).and_then(|v| v.as_integer()).unwrap_or(DEFAULT_BURST)
 }
 
-const WRITE_TYPES: [&str; 10] = ["add", "edit", "flag", "supersede", "archive", "unarchive", "move", "rename", "verify", "label"];
+const WRITE_TYPES: [&str; 11] = ["add", "edit", "flag", "supersede", "archive", "unarchive", "move", "rename", "verify", "label", "widen"];
 
 /// Commits in `range` whose subject starts with a write type, so site and chore commits do not count.
 fn commit_count(root: &Path, range: &[&str]) -> i64 {
@@ -814,12 +826,7 @@ pub(crate) fn add(
             });
         }
     }
-    let mut path = format!("{folder}/{base_slug}.md");
-    let mut n = 2;
-    while snap.files.contains_key(&path) || ctx.root.join(&path).exists() {
-        path = format!("{folder}/{base_slug}-{n}.md");
-        n += 1;
-    }
+    let path = free_path(snap, ctx.root, &folder, &base_slug);
 
     if let Some(step) = check_labels(kb, snap, action, approved, &path, &Mapping::new(), &fm.labels)? {
         return Ok(Err(step));
@@ -1303,8 +1310,87 @@ fn valid_slug(slug: &str) -> bool {
     !slug.is_empty() && slug.split('-').all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
 }
 
+/// The second project that confirmed a lesson, with the reason it gave.
+struct Widening {
+    /// The project the lesson left.
+    project: String,
+    /// The project that confirmed it, so it now applies to both.
+    confirming: String,
+    reason: String,
+}
+
+/// The project a lesson belongs to for a widen: its one `when.project` value, else the project folder
+/// it sits in, since lint allows a project lesson that names no project.
+fn widen_project(when: &Mapping, dir: &str) -> Option<String> {
+    let named = when.get("project").and_then(Value::as_str).map(str::to_string);
+    named.or_else(|| dir.strip_prefix("projects/").and_then(|r| r.split('/').next()).map(str::to_string))
+}
+
+/// Widens a lesson out of its project: `rkb widen`, and the widen `rkb used --worked` runs.
+fn widen(ctx: &Ctx, snap: Snapshot, approved: &[Decision], id: &str, reason: &str) -> Result<Outcome> {
+    let (lessons, _) = snap.lessons();
+    let old = find(&lessons, id)?;
+    let (old_dir, old_file) = old.path.rsplit_once('/').expect("lessons live in folders");
+    let from_another = format!("run `rkb widen {id} --reason <text>` from another project where the lesson holds");
+    let project = widen_project(&old.frontmatter.when, old_dir).ok_or_else(|| Error::NotReady {
+        reason: format!("lesson {id} is not a project lesson, so it is already general"),
+        fix: format!("run `rkb move {id} <folder>` to put it in another topic folder"),
+    })?;
+    let Some(here) = ctx.place.and_then(|p| p.project.as_ref()).map(|p| p.name.clone()) else {
+        return Err(Error::NotReady {
+            reason: "this folder matches no project, and a widen needs a second project".into(),
+            fix: from_another,
+        });
+    };
+    if here == project {
+        return Err(Error::NotReady {
+            reason: format!("lesson {id} already applies to project {project}, and a lesson widens only from a second project"),
+            fix: from_another,
+        });
+    }
+    let folder = format!("general/{}", old_dir.rsplit('/').next().unwrap_or(old_dir));
+    let path = free_path(&snap, ctx.root, &folder, old_file.trim_end_matches(".md"));
+    let stem = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".md").to_string();
+    let w = Widening { project: project.clone(), confirming: here, reason: reason.to_string() };
+    let out = relocate(ctx, snap, approved, id, Some(&folder), Some(&stem), Some(&w))?;
+    // The lesson is committed, so a state log that fails must not fail the command.
+    let _ = log_scope(ctx.state, id, "widened", &project, Some(&w.confirming));
+    Ok(out)
+}
+
+/// The reason `rkb used --worked` widens `id`, or `None` when the place is not a second project of the
+/// lesson, so a use record alone is written.
+pub fn used_widen(root: &Path, id: &str, place: Option<&Place>) -> Result<Option<String>> {
+    let Some(here) = place.and_then(|p| p.project.as_ref()).map(|p| p.name.clone()) else { return Ok(None) };
+    let (lesson, _) = crate::kb::find(root, id)?;
+    let dir = lesson.path.rsplit_once('/').map_or("", |(d, _)| d);
+    Ok(widen_project(&lesson.frontmatter.when, dir).is_some_and(|p| p != here).then(|| format!("worked in {here}")))
+}
+
+/// The lesson text a widen writes: no `when.project`, and `meta.widened` naming the second project.
+fn widened_text(old: &Lesson, w: &Widening, today: Date) -> String {
+    let mut fm = old.frontmatter.clone();
+    fm.when.remove("project");
+    let mut meta = Mapping::new();
+    meta.insert("date".into(), today.to_string().into());
+    meta.insert("from".into(), w.project.clone().into());
+    meta.insert("by".into(), w.confirming.clone().into());
+    meta.insert("reason".into(), w.reason.clone().into());
+    fm.meta.insert("widened".into(), Value::Mapping(meta));
+    lesson::write(&fm, &old.body)
+}
+
 /// Moves a lesson to `folder` or renames it to `slug`, with its assets, and rewrites every link to them in one commit.
-fn relocate(ctx: &Ctx, snap: Snapshot, approved: &[Decision], id: &str, folder: Option<&str>, slug: Option<&str>) -> Result<Outcome> {
+/// A `widening` also rewrites the frontmatter and names the commit `widen`.
+fn relocate(
+    ctx: &Ctx,
+    snap: Snapshot,
+    approved: &[Decision],
+    id: &str,
+    folder: Option<&str>,
+    slug: Option<&str>,
+    widening: Option<&Widening>,
+) -> Result<Outcome> {
     let (lessons, _) = snap.lessons();
     let old = find(&lessons, id)?;
     let (old_dir, old_file) = old.path.rsplit_once('/').expect("lessons live in folders");
@@ -1333,7 +1419,7 @@ fn relocate(ctx: &Ctx, snap: Snapshot, approved: &[Decision], id: &str, folder: 
             Decision::UseTopic { path } => Some(path.clone()),
             _ => None,
         }) {
-            return relocate(ctx, snap, &[], id, Some(&use_topic), None);
+            return relocate(ctx, snap, &[], id, Some(&use_topic), None, widening);
         }
         let (scope, name) = new_dir.rsplit_once('/').unwrap_or(("", new_dir));
         let topics = topics_in(ctx.root, scope);
@@ -1366,7 +1452,11 @@ fn relocate(ctx: &Ctx, snap: Snapshot, approved: &[Decision], id: &str, folder: 
             notes.push(Note::LinksUpdated(path.clone()));
         }
     }
-    let lesson_text = rewrite_links(&String::from_utf8_lossy(&snap.files[&old.path]), &old.path, &new_path, &moved);
+    let base = match widening {
+        Some(w) => widened_text(old, w, ctx.today),
+        None => String::from_utf8_lossy(&snap.files[&old.path]).into_owned(),
+    };
+    let lesson_text = rewrite_links(&base, &old.path, &new_path, &moved);
     for (from, to) in &moved {
         let data = next.files.remove(from).unwrap_or_default();
         next.files.insert(to.clone(), if from == &old.path { lesson_text.clone().into_bytes() } else { data });
@@ -1400,13 +1490,21 @@ fn relocate(ctx: &Ctx, snap: Snapshot, approved: &[Decision], id: &str, folder: 
     std::fs::remove_file(ctx.root.join(&old.path)).map_err(io(ctx.root.join(&old.path)))?;
     let _ = std::fs::remove_dir(ctx.root.join(&old_assets));
 
-    let kind = if folder.is_some() { "move" } else { "rename" };
+    let kind = match widening {
+        Some(_) => "widen",
+        None if folder.is_some() => "move",
+        None => "rename",
+    };
     let title = title_of(&old.body).unwrap_or_default();
     let message = format!("{kind}({new_dir}): {title} [{id}]");
-    let paths: Vec<&str> = moved.keys().chain(moved.values()).chain(changed.iter().map(|(p, _)| p)).map(String::as_str).collect();
+    let mut paths: Vec<&str> = moved.keys().chain(moved.values()).chain(changed.iter().map(|(p, _)| p)).map(String::as_str).collect();
     let mut add_args = vec!["add", "-A", "--"];
-    add_args.extend(&paths);
+    add_args.extend(paths.iter());
     git::run(ctx.root, &add_args)?;
+    // The `worked` line that widens a lesson rides along, as it does in `add`.
+    if widening.is_some() && crate::usage::stage(ctx.root)? {
+        paths.push(".rkb");
+    }
     git::commit_paths(ctx.root, &message, &paths)?;
     let commit = String::from_utf8_lossy(&git::run(ctx.root, &["rev-parse", "--short", "HEAD"])?).trim().to_string();
     let diff = String::from_utf8_lossy(&git::run(ctx.root, &["show", "-M", "--format=", &commit])?).into_owned();
@@ -1498,6 +1596,9 @@ pub(crate) fn finish(ctx: &Ctx, mut snap: Snapshot, p: Prepared) -> Result<Outco
     Ok(Outcome::Written(Written { kind: p.kind, id: p.id, path: p.path, title: p.title, commit, diff, notes: p.notes }))
 }
 
+/// The scope events of this machine: one line per narrowed or widened lesson.
+pub const SCOPE_LOG: &str = "scope.jsonl";
+
 /// Appends one line to `$XDG_STATE_HOME/rkb/scope.jsonl`: a lesson that narrowed to the project it was
 /// written in, or widened out of one, so `rkb doctor` can say whether a lesson leaves its first project.
 pub fn log_scope(state: &Path, id: &str, event: &str, project: &str, confirming: Option<&str>) -> Result<()> {
@@ -1510,7 +1611,7 @@ pub fn log_scope(state: &Path, id: &str, event: &str, project: &str, confirming:
     if let Some(c) = confirming {
         record["confirming"] = c.into();
     }
-    lock::append_line(&state.join("scope.jsonl"), &record.to_string())
+    lock::append_line(&state.join(SCOPE_LOG), &record.to_string())
 }
 
 #[cfg(test)]
