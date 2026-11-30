@@ -896,12 +896,134 @@ fn duplicates_get_a_note() {
     let v = add_ok(&env, "cpp", &lesson_with("Avoid std regex in hot loops too"));
     let notes = v["notes"].as_array().unwrap();
     assert!(notes.len() == 1 && notes[0].as_str().unwrap().contains(id) && notes[0].as_str().unwrap().contains("rkb edit"), "{v}");
+    assert!(!notes[0].as_str().unwrap().contains("rkb widen"), "one project folder needs no widen: {v}");
     let v = add_ok(&env, "cpp", &lesson_with("Link libstdc++ statically on old clusters"));
     assert_eq!(v["notes"], serde_json::json!([]));
     let v = add_ok(&env, "cpp", &lesson_with("Avoid std::regex in hot loops"));
     assert_eq!(v["path"], "general/cpp/avoid-std-regex-in-hot-loops-2.md");
     let human = stdout(&env.rkb_in(&["add", "--topic", "cpp", "--format", "human"], &lesson_with("Avoid std::regex in hot loops")));
     assert!(human.contains("note: looks like"), "{human}");
+}
+
+/// A git repository `name` under the temp home, with `remote` as its origin, so a project note matches it.
+fn repo_named(env: &Env, name: &str, remote: &str) -> PathBuf {
+    let dir = env.dir.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for args in [vec!["init", "-q"], vec!["commit", "-q", "--allow-empty", "-m", "root"], vec!["remote", "add", "origin", remote]] {
+        assert!(env.cmd("git").arg("-C").arg(&dir).args(&args).status().unwrap().success(), "{args:?}");
+    }
+    dir
+}
+
+/// A project note for `name`, whose remote `remote` the checkout of `repo_named` answers to.
+fn with_project(env: &Env, name: &str, remote: &str) {
+    env.write(&format!("projects/{name}/README.md"), &format!("---\nremotes:\n  - {remote}\n---\n\n# {name}\n"));
+    env.git(&["add", "-A"]);
+    assert!(env.git(&["commit", "-q", "-m", &format!("add: {name}")]).status.success());
+}
+
+/// `rkb add` run from `dir`, which decides the project a lesson with no scope of its own takes.
+fn add_in(env: &Env, dir: &Path, topic: &str, text: &str) -> serde_json::Value {
+    let mut c = env.cmd(env!("CARGO_BIN_EXE_rkb"));
+    c.current_dir(dir);
+    let o = rkb_with(c, &["add", "--topic", topic, "--format", "json"], text);
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", stdout(&o)))
+}
+
+/// `rkb add` from `dir` as an agent reads it, in human text.
+fn add_human_in(env: &Env, dir: &Path, topic: &str, text: &str) -> String {
+    let mut c = env.cmd(env!("CARGO_BIN_EXE_rkb"));
+    c.current_dir(dir);
+    stdout(&rkb_with(c, &["add", "--topic", topic, "--format", "human"], text))
+}
+
+#[test]
+fn a_lesson_with_no_scope_narrows_to_the_project_of_the_place() {
+    let env = kb_with_topics();
+    with_project(&env, "dftracer", "github.com/llnl/dftracer");
+    let repo = project_repo(&env, "git@github.com:llnl/dftracer.git");
+
+    let v = add_in(&env, &repo, "cmake", PITFALL);
+    assert_eq!(v["status"], "written", "{v}");
+    let path = v["path"].as_str().unwrap();
+    assert_eq!(path, "projects/dftracer/cmake/cmake-cannot-find-hdf5-unless-hdf5-root-is-set.md", "the folder follows the project");
+    let text = front(&env, path);
+    assert!(text.contains("when:\n  project: dftracer\n"), "the frontmatter holds the scope: {text}");
+    let notes = v["notes"].to_string();
+    assert!(notes.contains("narrowed to project dftracer") && notes.contains("rkb widen"), "{v}");
+
+    let log = std::fs::read_to_string(env.dir.path().join("state/rkb/scope.jsonl")).unwrap();
+    let lines: Vec<serde_json::Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1, "one narrowed line: {log}");
+    assert_eq!(
+        (lines[0]["event"].as_str(), lines[0]["project"].as_str(), lines[0]["id"].as_str()),
+        (Some("narrowed"), Some("dftracer"), v["id"].as_str()),
+        "{log}"
+    );
+
+    let human = add_human_in(&env, &repo, "cpp", &lesson_with("A second lesson here"));
+    assert!(human.contains("narrowed to project dftracer") && human.contains("rkb widen"), "{human}");
+    assert_eq!(stdout(&env.git(&["status", "--porcelain"])).trim(), "", "one commit per lesson");
+}
+
+#[test]
+fn a_lesson_with_no_scope_outside_a_project_stays_general() {
+    let env = kb_with_topics();
+    let v = add_ok(&env, "cmake", PITFALL);
+    assert_eq!(v["path"], "general/cmake/cmake-cannot-find-hdf5-unless-hdf5-root-is-set.md", "{v}");
+    assert!(!v["notes"].to_string().contains("narrowed"), "{v}");
+    assert!(!env.dir.path().join("state/rkb/scope.jsonl").exists(), "no line when nothing narrowed");
+}
+
+#[test]
+fn a_topic_resolves_in_every_scope() {
+    let env = kb_with_topics();
+    with_project(&env, "dftracer", "github.com/llnl/dftracer");
+    let repo = project_repo(&env, "git@github.com:llnl/dftracer.git");
+
+    // An alias of a general topic note names the folder of a narrowed write.
+    let v = add_in(&env, &repo, "c++", &lesson_with("Avoid std::regex in hot loops"));
+    assert_eq!(v["path"], "projects/dftracer/cpp/avoid-std-regex-in-hot-loops.md", "{v}");
+    // A whole folder as the topic loses its scope prefix.
+    let v = add_in(&env, &repo, "general/regex", &lesson_with("Do not use regex for paths"));
+    assert_eq!(v["path"], "projects/dftracer/regex/do-not-use-regex-for-paths.md", "{v}");
+    // An alias written in the note of another project counts too.
+    with_project(&env, "rgit", "github.com/example/rgit");
+    env.write("projects/rgit/zsh/README.md", "---\naliases:\n  - zshrc\n---\n\n# zsh\n");
+    let v = add_in(&env, &repo, "zshrc", &lesson_with("Quote variables in zsh arrays"));
+    assert_eq!(v["path"], "projects/dftracer/zsh/quote-variables-in-zsh-arrays.md", "{v}");
+    assert!(env.rkb(&["lint"]).status.success(), "the notes stay valid");
+}
+
+#[test]
+fn a_similar_lesson_in_another_project_names_widen() {
+    let env = graph_kb();
+    with_project(&env, "rgit", "github.com/example/rgit");
+    with_project(&env, "skills", "github.com/example/skills");
+    // The text of a lesson that `rkb dupes` already pairs, kept in another project's folder.
+    let src = std::fs::read_to_string(env.kb().join("general/build/new-library-not-found-until-cmake-cache-is-cleared.md")).unwrap();
+    let body = src.split_once("\n---\n").unwrap().1;
+    let copy = format!(
+        "---\nschema: 1\nid: 1b00000011\ntype: pitfall\nstatus: active\nverified: 2026-09-26\nverified_how: read\ntags:\n  - cmake\nwhen:\n  project: rgit\n---\n{}",
+        body.replace(
+            "A new library is not found until the CMake cache is cleared",
+            "A new library is not found until the cache is cleared"
+        )
+    );
+    env.write("projects/rgit/build/new-library-not-found.md", &copy);
+    env.git(&["add", "-A"]);
+    assert!(env.git(&["commit", "-q", "-m", "add: rgit"]).status.success());
+
+    let repo = repo_named(&env, "skills", "git@github.com:example/skills.git");
+    let text = format!("---\ntype: pitfall\nverified_how: read\ntags:\n  - cmake\n---\n{body}");
+    let v = add_in(&env, &repo, "build", &text);
+    assert!(v["path"].as_str().unwrap().starts_with("projects/skills/build/"), "{v}");
+    let notes: Vec<&str> = v["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+    assert!(
+        notes.iter().any(|n| n.contains("rkb widen") && n.contains("1b00000011")),
+        "the note names widen and the id of the other project's lesson: {notes:?}"
+    );
+    assert!(notes.iter().any(|n| !n.contains("rkb widen")), "the same claim in the same project keeps the plain note: {notes:?}");
 }
 
 #[test]
@@ -1732,6 +1854,109 @@ fn set_chain(env: &Env, rest: &str) {
 
 fn ids(v: &serde_json::Value) -> Vec<String> {
     v["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// A lesson of `projects/rgit`, whose long body ranks it low for `zshrc for loop variable`.
+const ZSHRC: &str = "---
+schema: 1
+id: 1a00000022
+type: pitfall
+status: active
+verified: 2026-09-25
+verified_how: ran
+tags:
+  - zsh
+when:
+  project: rgit
+---
+
+# A local for loop in zshrc shadows the loop variable
+
+## Symptom
+A prompt function prints the value of the caller.
+
+## Cause
+The loop binding is not local, so it stays set after the loop.
+
+## Fix
+Name the binding differently or declare it local before use.
+
+## Evidence
+Saw the prompt print the caller value.
+
+## Notes
+The whole shell startup file is read in this order, and each step can set state that the next one
+sees. A careful order keeps the interactive shell predictable, and a careless one hides a value
+behind another name. Read the file top to bottom before you change it, because a later line can
+undo an earlier one and the shell then reports whatever the last write left. Keep the pieces small
+and check each one in a fresh shell, since a value set in the parent shell hides a mistake in the
+file. Write the check down, run it twice, and keep the diff short so a later reader can follow it.
+";
+
+/// A knowledge base with one lesson in the other project `rgit`, and the checkout of the project `skills`
+/// that the search runs in.
+fn elsewhere_kb() -> (Env, PathBuf) {
+    let env = kb_with_topics();
+    with_project(&env, "rgit", "github.com/example/rgit");
+    with_project(&env, "skills", "github.com/example/skills");
+    env.write("projects/rgit/zsh/zshrc-loop.md", ZSHRC);
+    env.git(&["add", "-A"]);
+    assert!(env.git(&["commit", "-q", "-m", "add: zsh"]).status.success());
+    let repo = repo_named(&env, "skills", "git@github.com:example/skills.git");
+    (env, repo)
+}
+
+#[test]
+fn search_names_a_lesson_of_another_project() {
+    let (env, repo) = elsewhere_kb();
+    let (v, human) = in_dir(&env, &repo, &["search", "zshrc loop variable shadows"], &[]);
+    assert_eq!(v["results"], serde_json::json!([]), "another project's lesson is no main hit: {v}");
+    let rows = v["elsewhere"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!((rows[0]["id"].as_str(), rows[0]["project"].as_str()), (Some("1a00000022"), Some("rgit")), "{v}");
+    assert!(human.contains("In another project:") && human.contains("project rgit"), "{human}");
+    assert!(human.contains("rkb widen <id> --reason <text>") && human.contains("rkb used <id> --worked"), "the widen commands: {human}");
+    assert!(v["help"].to_string().contains("rkb widen"), "{v}");
+
+    // `--all` makes it an ordinary result, so nothing is apart any more.
+    let (v, _) = in_dir(&env, &repo, &["search", "zshrc loop variable shadows", "--all"], &[]);
+    assert_eq!(v["results"][0]["id"], "1a00000022", "{v}");
+    assert!(v.get("elsewhere").is_none(), "no section with --all: {v}");
+
+    // A hook pushes no lesson of another project, even when the failure is that lesson's words.
+    let mut failed = bash("s-elsewhere", &repo, "zsh -c 'for v in *; do echo $v; done'");
+    failed["error"] = "Exit code 1\nzshrc loop variable shadows the value the caller set\n".into();
+    let out = hook(&env, "tool-failed", &failed);
+    assert!(!out.contains("1a00000022"), "a hook pushes no elsewhere lesson: {out}");
+}
+
+#[test]
+fn a_strong_lesson_of_another_project_keeps_the_weak_hits_here() {
+    let (env, repo) = elsewhere_kb();
+    let weak = "---\ntype: fact\nverified_how: ran\ntags:\n  - zsh\n---\n\n# Prompt themes read the zshrc last\n\n## Statement\nA prompt theme reads the zshrc after the plugins.\n\n## Evidence\nRan it.\n";
+    let id = add_ok(&env, "zsh", weak)["id"].as_str().unwrap().to_string();
+    let (v, _) = in_dir(&env, &repo, &["search", "zshrc loop variable shadows"], &[]);
+    let ids: Vec<&str> = v["results"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(ids.contains(&id.as_str()), "the scoped hit is ranked without the other project's lesson: {v}");
+    assert_eq!(v["elsewhere"][0]["id"], "1a00000022", "{v}");
+}
+
+#[test]
+fn search_keeps_a_weak_lesson_of_another_project_out() {
+    let (env, repo) = elsewhere_kb();
+    for i in 1..=5 {
+        let text = format!(
+            "---\ntype: fact\nverified_how: ran\ntags:\n  - zsh\n---\n\n# Zshrc for loop variable {i}\n\n## Statement\nA zshrc for loop variable stays local in case {i}.\n\n## Evidence\nRan it.\n"
+        );
+        add_ok(&env, "zsh", &text);
+    }
+    let (v, _) = in_dir(&env, &repo, &["search", "zshrc for loop variable", "--all"], &[]);
+    let ids: Vec<&str> = v["results"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(ids.len() >= 5 && !ids[..5].contains(&"1a00000022"), "the other project's lesson ranks below the top 5: {v}");
+
+    let (v, human) = in_dir(&env, &repo, &["search", "zshrc for loop variable"], &[]);
+    assert!(v.get("elsewhere").is_none(), "a weak lesson of another project stays out: {v}");
+    assert!(!human.contains("In another project:"), "{human}");
 }
 
 #[test]
@@ -6381,10 +6606,17 @@ fn worked_adds_the_failure_query() {
 }
 
 fn promote_item(env: &Env, id: &str, sig: &str, body: &str, answer: &str) -> serde_json::Value {
+    promote_item_from(env, id, sig, None, body, answer)
+}
+
+/// `promote_item` for an item whose session ran in `cwd`, which decides the project it narrows to.
+fn promote_item_from(env: &Env, id: &str, sig: &str, cwd: Option<&Path>, body: &str, answer: &str) -> serde_json::Value {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let dir = env.dir.path().join("state/rkb/inbox");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(format!("{id}.md")), format!("---\nkind: note\ntime: {now}\nsignatures:\n  - {sig}\n---\n\n{body}\n")).unwrap();
+    let cwd = cwd.map(|c| format!("cwd: {}\n", c.display())).unwrap_or_default();
+    std::fs::write(dir.join(format!("{id}.md")), format!("---\nkind: note\ntime: {now}\n{cwd}signatures:\n  - {sig}\n---\n\n{body}\n"))
+        .unwrap();
     std::fs::write(
         env.dir.path().join("state/rkb/signatures.jsonl"),
         format!("{{\"time\":{now},\"sig\":\"{sig}\",\"session\":\"s1\"}}\n{{\"time\":{now},\"sig\":\"{sig}\",\"session\":\"s2\"}}\n"),
@@ -6403,6 +6635,38 @@ fn promote_env() -> Env {
     env.write_abs(&env.dir.path().join("config/rkb/config.toml"), "[observer]\npi = \"session\"\n");
     approve_as_claude(&env);
     env
+}
+
+#[test]
+fn a_promotion_narrows_to_the_project_of_the_item_cwd() {
+    let env = promote_env();
+    with_project(&env, "rgit", "github.com/example/rgit");
+    let repo = repo_named(&env, "rgit", "git@github.com:example/rgit.git");
+    let v = promote_item_from(
+        &env,
+        "0a1b2c3d4e",
+        "aaabbbcccddd",
+        Some(&repo),
+        "cmake could not find HDF5 on this machine",
+        r#"{"action":"add","topic":"cmake","type":"fact","title":"Cmake needs the prefix","queries":["cmake could not find HDF5"],"sections":{"Statement":"cmake could not find HDF5 on this machine","Evidence":"ran it"},"quotes":["cmake could not find HDF5"]}"#,
+    );
+    assert_eq!((v["promoted"].as_u64(), v["results"][0]["action"].as_str()), (Some(1), Some("add")), "{v}");
+    let path = "projects/rgit/cmake/cmake-needs-the-prefix.md";
+    assert_eq!(stdout(&env.git(&["show", "--name-only", "--format=", "HEAD"])).trim(), path, "the folder follows the item's project");
+    assert!(front(&env, path).contains("when:\n  project: rgit\n"), "the frontmatter holds the scope");
+    let log = std::fs::read_to_string(env.dir.path().join("state/rkb/scope.jsonl")).unwrap();
+    assert!(log.contains("\"event\":\"narrowed\"") && log.contains("\"project\":\"rgit\""), "{log}");
+
+    // An item with no `cwd` says nothing about a project, so the lesson stays general.
+    let v = promote_item(
+        &env,
+        "0a1b2c3d4f",
+        "eeefff000111",
+        "ninja is faster than make here",
+        r#"{"action":"add","topic":"cmake","type":"fact","title":"Ninja is faster than make","queries":["ninja is faster than make"],"sections":{"Statement":"ninja is faster than make here","Evidence":"ran it"},"quotes":["ninja is faster than make"]}"#,
+    );
+    assert_eq!(v["promoted"], 1, "{v}");
+    assert_eq!(stdout(&env.git(&["show", "--name-only", "--format=", "HEAD"])).trim(), "general/cmake/ninja-is-faster-than-make.md");
 }
 
 #[test]

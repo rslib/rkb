@@ -72,7 +72,13 @@ pub fn search(env: &Env, facts: &Facts, mode: Mode, opts: Options, only: Option<
     let ranked = matches!(mode, Mode::Ranked(_));
     let top = if ranked { Settings::load(&env.root).top } else { 0 };
     let limit = opts.limit;
-    let mut r = search::search_with(&env.root, &roots.extras, &place, facts, &mode, &Options { limit: limit.max(top), ..opts })?;
+    let options = Options { limit: limit.max(top), ..opts };
+    // A lesson of another project ranks nowhere in a scoped search, so `rkb search` reads those folders
+    // too and fills `elsewhere` from the same pass.
+    let mut r = match &mode {
+        Mode::Ranked(_) if !options.all => search::search_apart(&env.root, &roots.extras, &place, facts, &mode, &options)?,
+        _ => search::search_with(&env.root, &roots.extras, &place, facts, &mode, &options)?,
+    };
     let ranking = match &mode {
         Mode::Ranked(q) => Some(rerank_hits(env, q, &mut r, limit, only, None)?),
         _ => None,
@@ -128,42 +134,65 @@ pub fn search(env: &Env, facts: &Facts, mode: Mode, opts: Options, only: Option<
     } else if r.hits.is_empty() {
         human.push_str("\nNo lessons match. Try `rkb find` for names, `--all` for every folder, or `rkb list` to browse.\n");
     }
+    if !r.elsewhere.is_empty() {
+        human.push_str(&format!("\n{}\n", paint(c, "1", "In another project:")));
+        for h in &r.elsewhere {
+            let (mk, color) = marker(h.kind, m);
+            let project = project_of(&h.path).unwrap_or_default();
+            human.push_str(&format!("\n  {} {}\n", paint(c, color, mk), cut(&h.title, w.saturating_sub(4).max(20), m)));
+            human.push_str(&format!("    {}\n", paint(c, "2", &format!("{} {} {} {} project {project}", h.id, m.sep, h.path, m.sep))));
+        }
+        human.push_str(&format!(
+            "\n  {}\n",
+            paint(
+                c,
+                "2",
+                "It may be the same claim here. Check `applies`, and run `rkb widen <id> --reason <text>` or `rkb used <id> --worked` when it holds."
+            )
+        ));
+    }
     if let Some(h) = hidden_text(&r) {
         human.push_str(&format!("\n{}\n", paint(c, "2", &h)));
     }
 
     let usage = rkb_core::usage::counts(&env.root);
-    let rows: Vec<Value> = r
-        .hits
+    let row = |h: &search::Hit| -> Value {
+        let u = usage.get(&h.id).cloned().unwrap_or_default();
+        let mut row = json!({
+            "id": h.id,
+            "type": kind_name(h.kind),
+            "title": h.title,
+            "path": h.path,
+            "status": h.status.as_str(),
+            "tier": h.tier.as_str(),
+            "applies": h.applies.as_str(),
+            "worked": u.worked,
+            "failed": u.failed,
+            "injected": u.injected,
+            "irrelevant": u.irrelevant,
+        });
+        if let Some(kb) = &h.kb {
+            row["kb"] = json!(kb);
+        }
+        if let Some(d) = h.expired {
+            row["expired"] = json!(d.to_string());
+        }
+        if let Some(rel) = h.relevance {
+            row["relevance"] = json!(crate::output::score2(rel));
+        }
+        match &h.line {
+            Some((n, line)) => row["line"] = json!(format!("{n}: {}", crate::output::cut(line, SUMMARY_LIMIT, "rkb show <id>"))),
+            None => row["summary"] = json!(crate::output::cut(&h.summary, SUMMARY_LIMIT, "rkb show <id>")),
+        }
+        row
+    };
+    let rows: Vec<Value> = r.hits.iter().map(&row).collect();
+    let elsewhere: Vec<Value> = r
+        .elsewhere
         .iter()
         .map(|h| {
-            let u = usage.get(&h.id).cloned().unwrap_or_default();
-            let mut row = json!({
-                "id": h.id,
-                "type": kind_name(h.kind),
-                "title": h.title,
-                "path": h.path,
-                "status": h.status.as_str(),
-                "tier": h.tier.as_str(),
-                "applies": h.applies.as_str(),
-                "worked": u.worked,
-                "failed": u.failed,
-                "injected": u.injected,
-                "irrelevant": u.irrelevant,
-            });
-            if let Some(kb) = &h.kb {
-                row["kb"] = json!(kb);
-            }
-            if let Some(d) = h.expired {
-                row["expired"] = json!(d.to_string());
-            }
-            if let Some(rel) = h.relevance {
-                row["relevance"] = json!(crate::output::score2(rel));
-            }
-            match &h.line {
-                Some((n, line)) => row["line"] = json!(format!("{n}: {}", crate::output::cut(line, SUMMARY_LIMIT, "rkb show <id>"))),
-                None => row["summary"] = json!(crate::output::cut(&h.summary, SUMMARY_LIMIT, "rkb show <id>")),
-            }
+            let mut row = row(h);
+            row["project"] = json!(project_of(&h.path).unwrap_or_default());
             row
         })
         .collect();
@@ -175,6 +204,9 @@ pub fn search(env: &Env, facts: &Facts, mode: Mode, opts: Options, only: Option<
         }
     }
     let mut data = json!({ "query": query, "mode": label, "results": rows });
+    if !elsewhere.is_empty() {
+        data["elsewhere"] = json!(elsewhere);
+    }
     if !inbox.is_empty() {
         data["inbox"] = json!(inbox.iter().map(|(id, line, at)| json!({ "id": id, "line": line, "at": at })).collect::<Vec<_>>());
     }
@@ -196,6 +228,9 @@ pub fn search(env: &Env, facts: &Facts, mode: Mode, opts: Options, only: Option<
             vec!["Run `rkb show <id>` to read a lesson; check `applies` before you act on it".into()]
         }
         .into_iter()
+        .chain((!r.elsewhere.is_empty()).then(|| {
+            "A lesson of another project may be the same claim: check `applies`, then run `rkb widen <id> --reason <text>` or `rkb used <id> --worked` when it holds here".to_string()
+        }))
         .chain((!inbox.is_empty()).then(|| {
             "Run `rkb show <id> --line <at>` for an inbox item; if it fixes the problem, run `rkb used <id> --worked`".to_string()
         }))
@@ -204,6 +239,11 @@ pub fn search(env: &Env, facts: &Facts, mode: Mode, opts: Options, only: Option<
         .collect();
     data["help"] = json!(help);
     Ok(Output { data, human, exit: 0, raw: false })
+}
+
+/// The project folder a lesson sits in, for the `elsewhere` line.
+fn project_of(path: &str) -> Option<&str> {
+    path.strip_prefix("projects/")?.split('/').next()
 }
 
 /// Removes ANSI color codes, to measure the visible width of a painted string.

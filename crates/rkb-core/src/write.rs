@@ -60,8 +60,11 @@ pub enum Note {
     Unarchived(String),
     /// A project folder note that records the current repository's remote.
     ProjectNote { path: String, remote: String },
-    /// An existing lesson in the same topic that looks like the new one.
-    Similar { id: String, title: String, path: String },
+    /// An existing lesson that looks like the new one. `widen` is set when it sits in another
+    /// project's folder, where the same claim may belong to both.
+    Similar { id: String, title: String, path: String, widen: bool },
+    /// A lesson that named no project, so it took the one of the place it was written in.
+    Narrowed { project: String },
     /// A new topic folder whose name is close to existing topics, which may be where the lesson belongs.
     CloseTopic { folder: String, close: Vec<String> },
 }
@@ -76,8 +79,20 @@ impl Note {
             Note::Checked(m) => m.clone(),
             Note::Unarchived(p) => format!("{p} is active again and back in search"),
             Note::ProjectNote { path, remote } => format!("wrote {path} with the remote {remote}"),
-            Note::Similar { id, title, path } => format!(
-                "looks like {id} \"{title}\" ({path}); if they say the same, merge the new text into it with `rkb edit {id} --base <hash>`, then `rkb supersede <new id> --by {id} --reason \"merged\"`"
+            Note::Similar { id, title, path, widen } => {
+                let merge = format!(
+                    "looks like {id} \"{title}\" ({path}); if they say the same, merge the new text into it with `rkb edit {id} --base <hash>`, then `rkb supersede <new id> --by {id} --reason \"merged\"`"
+                );
+                if *widen {
+                    format!(
+                        "{merge}; if the claim holds in both projects, run `rkb widen {id} --reason <text>`, then `rkb supersede <new id> --by {id} --reason \"widened\"`"
+                    )
+                } else {
+                    merge
+                }
+            }
+            Note::Narrowed { project } => format!(
+                "narrowed to project {project}, because the lesson names no project; run `rkb widen <id> --reason <text>` from another project where it holds"
             ),
             Note::CloseTopic { folder, close } => format!(
                 "{folder} is new and its name is close to {}; if the lesson belongs there, run `rkb move <id> <folder>`",
@@ -704,6 +719,7 @@ pub(crate) fn add(
         map.insert("verified".into(), ctx.today.to_string().into());
     }
     set_meta(&mut map, "source", origin(ctx.today, inbox, session, quote));
+    let narrowed = narrow(&mut map, ctx.place);
     let fm: Frontmatter = serde_norway::from_value(Value::Mapping(map)).map_err(|e| refused(format!("frontmatter: {e}")))?;
 
     let scope = scope_of(&fm.when);
@@ -713,7 +729,7 @@ pub(crate) fn add(
             Decision::UseTopic { path } => Some(path.clone()),
             _ => None,
         })
-        .unwrap_or_else(|| format!("{scope}/{}", resolve_topic(snap, &scope, topic)));
+        .unwrap_or_else(|| format!("{scope}/{}", resolve_topic(snap, topic)));
 
     let project_note = approved.iter().find_map(|d| match d {
         Decision::CreateProject { path, remotes, root_commit } if *path == folder => Some((remotes.clone(), root_commit.clone())),
@@ -722,6 +738,9 @@ pub(crate) fn add(
     let exists = ctx.root.join(&folder).is_dir() || snap.files.keys().any(|k| k.starts_with(&format!("{folder}/")));
     let decided = approved.iter().any(|d| matches!(d, Decision::CreateFolder { path } | Decision::UseTopic { path } if *path == folder));
     let mut notes = vec![];
+    if let Some(project) = narrowed {
+        notes.push(Note::Narrowed { project });
+    }
     let mut project_note = project_note;
     if !exists && project_note.is_none() {
         let name = folder.rsplit('/').next().unwrap();
@@ -773,7 +792,12 @@ pub(crate) fn add(
         let stem = l.path.rsplit('/').next().unwrap().trim_end_matches(".md");
         let other = title_of(&l.body).unwrap_or_default();
         if stem == base_slug || jaccard(&other, &title) >= SIMILAR_TITLE {
-            notes.push(Note::Similar { id: l.frontmatter.id.clone(), title: other, path: l.path.clone() });
+            notes.push(Note::Similar {
+                id: l.frontmatter.id.clone(),
+                title: other,
+                path: l.path.clone(),
+                widen: another_project(&l.path, &folder),
+            });
         }
     }
     let new = Lesson { path: format!("{folder}/{base_slug}.md"), frontmatter: fm.clone(), body: body_text.to_string(), body_line: 1 };
@@ -782,7 +806,12 @@ pub(crate) fn add(
     for (_, b, _) in crate::graph::Vectors::new(&set).pairs(&[set.len() - 1], crate::graph::min_from(Some(kb))) {
         let l = set[b];
         if !notes.iter().any(|n| matches!(n, Note::Similar { id, .. } if *id == l.frontmatter.id)) {
-            notes.push(Note::Similar { id: l.frontmatter.id.clone(), title: crate::graph::title(l), path: l.path.clone() });
+            notes.push(Note::Similar {
+                id: l.frontmatter.id.clone(),
+                title: crate::graph::title(l),
+                path: l.path.clone(),
+                widen: another_project(&l.path, &folder),
+            });
         }
     }
     let mut path = format!("{folder}/{base_slug}.md");
@@ -834,6 +863,19 @@ fn origin(date: Date, inbox: Option<&str>, session: Option<&str>, quote: Option<
         m.insert("quote".into(), q.into());
     }
     m
+}
+
+/// The project a lesson with no scope of its own takes from the place, set as `when.project`, so the
+/// lesson never reaches a project it was not written in.
+fn narrow(map: &mut Mapping, place: Option<&Place>) -> Option<String> {
+    let project = place?.project.as_ref()?.name.clone();
+    let when = map.entry("when".into()).or_insert_with(|| Value::Mapping(Mapping::new()));
+    let Value::Mapping(when) = when else { return None };
+    if when.contains_key("project") || when.contains_key("system") {
+        return None;
+    }
+    when.insert("project".into(), project.clone().into());
+    Some(project)
 }
 
 /// Sets `meta.<key>` in a frontmatter mapping, keeping the other `meta` keys and a value the author gave.
@@ -917,12 +959,12 @@ fn project_note_text(scope: &str, remotes: &[String], root_commit: Option<&str>)
     format!("---\n{}---\n\n# {name}\n", crate::yaml::block(&Value::Mapping(m)))
 }
 
-fn resolve_topic(snap: &Snapshot, scope: &str, topic: &str) -> String {
-    // Agents often give the whole folder, such as `general/rust`.
-    let prefix = format!("{scope}/");
-    let topic = topic.trim_end_matches('/').strip_prefix(&prefix).unwrap_or(topic);
+/// The topic folder a `--topic` value names: agents often give the whole folder, such as
+/// `general/rust` or `projects/dftracer/cmake`, and the alias of a topic note in any scope counts.
+fn resolve_topic(snap: &Snapshot, topic: &str) -> String {
+    let topic = strip_scope(topic.trim_end_matches('/'));
     for (path, data) in snap.of_kind(FileKind::FolderNote) {
-        if note_role(path) != NoteRole::Topic || !path.starts_with(&format!("{scope}/")) {
+        if note_role(path) != NoteRole::Topic {
             continue;
         }
         let note: TopicNote = config::parse_note(&String::from_utf8_lossy(data)).unwrap_or_default();
@@ -931,6 +973,28 @@ fn resolve_topic(snap: &Snapshot, scope: &str, topic: &str) -> String {
         }
     }
     topic.to_string()
+}
+
+/// The bare topic name of a folder in any scope: `general/rust`, `projects/dftracer/cmake` or
+/// `systems/hpc1/mpi`.
+fn strip_scope(topic: &str) -> &str {
+    let mut parts = topic.splitn(3, '/');
+    let rest = match parts.next() {
+        Some("general") => parts.next(),
+        Some("projects" | "systems") => parts.next().and(parts.next()),
+        _ => None,
+    };
+    rest.filter(|r| !r.is_empty()).unwrap_or(topic)
+}
+
+/// Whether a match sits in another project's folder than the write, where the same claim may hold in
+/// both projects and widening is the fix.
+fn another_project(matched: &str, folder: &str) -> bool {
+    let project = |p: &str| p.strip_prefix("projects/").and_then(|r| r.split('/').next()).map(str::to_string);
+    match (project(matched), project(folder)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
 }
 
 fn topics_in(root: &Path, scope: &str) -> Vec<String> {
@@ -1424,8 +1488,29 @@ pub(crate) fn finish(ctx: &Ctx, mut snap: Snapshot, p: Prepared) -> Result<Outco
     let diff = String::from_utf8_lossy(&git::run(ctx.root, &["show", "--format=", &commit])?).into_owned();
     if !p.id.is_empty() {
         crate::hooks::log_written(ctx.state, &p.id, p.kind);
+        for note in &p.notes {
+            if let Note::Narrowed { project } = note {
+                // The lesson is committed, so a state log that fails must not fail the command.
+                let _ = log_scope(ctx.state, &p.id, "narrowed", project, None);
+            }
+        }
     }
     Ok(Outcome::Written(Written { kind: p.kind, id: p.id, path: p.path, title: p.title, commit, diff, notes: p.notes }))
+}
+
+/// Appends one line to `$XDG_STATE_HOME/rkb/scope.jsonl`: a lesson that narrowed to the project it was
+/// written in, or widened out of one, so `rkb doctor` can say whether a lesson leaves its first project.
+pub fn log_scope(state: &Path, id: &str, event: &str, project: &str, confirming: Option<&str>) -> Result<()> {
+    let mut record = serde_json::json!({
+        "time": jiff::Timestamp::now().to_string(),
+        "id": id,
+        "event": event,
+        "project": project,
+    });
+    if let Some(c) = confirming {
+        record["confirming"] = c.into();
+    }
+    lock::append_line(&state.join("scope.jsonl"), &record.to_string())
 }
 
 #[cfg(test)]

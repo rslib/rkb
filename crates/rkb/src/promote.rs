@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use rkb_core::conditions::Facts;
+use rkb_core::lint::LintEnv;
 use rkb_core::observer::{self, Ran};
 use rkb_core::promote;
 use rkb_core::request::{self, Action};
@@ -92,6 +93,21 @@ fn lesson_text(answer: &promote::Answer) -> String {
     }
     let title = answer.json["title"].as_str().unwrap_or("Promoted lesson");
     format!("{fm}# {title}\n\n{text}")
+}
+
+/// The env a promotion writes with. `rkb promote` runs from launchd with no place of its own, so the
+/// place is located from the inbox item's `cwd`: the session that failed ran in that project.
+fn item_env(env: &Env, item: &distill::Item) -> Env {
+    let hints = rkb_core::matching::Hints::default();
+    let place =
+        item.meta.cwd.as_deref().and_then(|cwd| rkb_core::state::locate(&env.root, std::path::Path::new(cwd), &hints, &env.state).ok());
+    Env {
+        root: env.root.clone(),
+        lint: LintEnv { user: env.lint.user.clone(), home: env.lint.home.clone() },
+        state: env.state.clone(),
+        colored: env.colored,
+        place: place.or_else(|| env.place.clone()),
+    }
 }
 
 /// Promotes up to `max` repeated items with one model call each, under the upkeep lock. `max` defaults
@@ -260,7 +276,7 @@ pub fn run_locked<F: FnMut() -> bool>(
         }
         let written = match answer.action.as_str() {
             "add" => writes::add(
-                env,
+                &item_env(env, item),
                 answer.json["topic"].as_str().map(str::to_string),
                 answer.json["type"].as_str().map(str::to_string),
                 false,

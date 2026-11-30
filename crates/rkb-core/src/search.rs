@@ -25,6 +25,10 @@ const PART_WEIGHT: f64 = 0.5;
 const EXPIRED_FACTOR: f64 = 0.9;
 /// Results below this share of the best score are noise from common words and are dropped.
 const MIN_RELATIVE_SCORE: f64 = 0.3;
+/// An `elsewhere` lesson must rank this high in the query over every folder, and at most this many
+/// are listed.
+const ELSEWHERE_TOP: usize = 5;
+const ELSEWHERE_MAX: usize = 2;
 
 #[derive(Debug, Clone)]
 pub enum Mode {
@@ -164,6 +168,9 @@ pub struct Hit {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Results {
     pub hits: Vec<Hit>,
+    /// Up to 2 lessons of another project's folder that rank high for the query. They are shown apart,
+    /// because a lesson of another project may be the same claim here.
+    pub elsewhere: Vec<Hit>,
     /// Results hidden because `applies` is `no`, and the keys that said `no`.
     pub hidden: usize,
     pub hidden_by: BTreeMap<String, usize>,
@@ -477,6 +484,36 @@ fn scope_order(path: &str, place: &Place) -> u8 {
     }
 }
 
+/// A lesson read from one knowledge base, with the root it lives in.
+struct Loaded {
+    lesson: Lesson,
+    text: String,
+    kb: Option<String>,
+    root: PathBuf,
+}
+
+fn sources<'a>(root: &'a Path, extras: &'a [Extra]) -> Vec<(Option<String>, &'a Path)> {
+    let mut out: Vec<(Option<String>, &Path)> = vec![(None, root)];
+    out.extend(extras.iter().map(|e| (Some(e.name.clone()), e.path.as_path())));
+    out
+}
+
+/// Reads every lesson file that `keep` accepts, in parallel. A file that does not parse is skipped.
+fn read(sources: &[(Option<String>, &Path)], keep: &dyn Fn(&str) -> bool) -> Result<Vec<Loaded>> {
+    let mut loaded: Vec<Loaded> = vec![];
+    for (kb, src) in sources {
+        let paths: Vec<String> = crate::kb::paths(src)?.into_iter().filter(|p| classify(p) == FileKind::Lesson && keep(p)).collect();
+        let texts: Vec<(&String, String)> =
+            paths.iter().filter_map(|p| std::fs::read_to_string(src.join(p)).ok().map(|t| (p, t))).collect();
+        let parsed: Vec<(Lesson, String)> =
+            parallel(&texts, |(p, text)| crate::lesson::parse(p, text).ok().map(|l| (l, text.clone()))).into_iter().flatten().collect();
+        for (lesson, text) in parsed {
+            loaded.push(Loaded { lesson, text, kb: kb.clone(), root: src.to_path_buf() });
+        }
+    }
+    Ok(loaded)
+}
+
 /// Runs a search from `place` with `facts` for the `when` conditions, over the main knowledge base only.
 pub fn search(root: &Path, place: &Place, facts: &Facts, mode: &Mode, opts: &Options) -> Result<Results> {
     search_with(root, &[], place, facts, mode, opts)
@@ -488,35 +525,39 @@ pub fn search(root: &Path, place: &Place, facts: &Facts, mode: &Mode, opts: &Opt
 pub fn search_with(root: &Path, extras: &[Extra], place: &Place, facts: &Facts, mode: &Mode, opts: &Options) -> Result<Results> {
     let folders = scope(place, opts.all);
     let in_scope = |p: &str| folders.as_ref().is_none_or(|f| f.iter().any(|x| p.starts_with(x.as_str())));
-    let mut sources: Vec<(Option<String>, &Path)> = vec![(None, root)];
-    sources.extend(extras.iter().map(|e| (Some(e.name.clone()), e.path.as_path())));
+    let loaded = read(&sources(root, extras), &in_scope)?;
+    let current: Vec<usize> = (0..loaded.len()).collect();
+    let ordered = order(root, &loaded, &current, place, mode, opts)?;
+    finish(root, &loaded, ordered, place, facts, opts)
+}
 
-    struct Loaded {
-        lesson: Lesson,
-        text: String,
-        kb: Option<String>,
-        root: PathBuf,
-    }
-    let mut loaded: Vec<Loaded> = vec![];
-    for (kb, src) in &sources {
-        let paths: Vec<String> = crate::kb::paths(src)?.into_iter().filter(|p| classify(p) == FileKind::Lesson && in_scope(p)).collect();
-        let texts: Vec<(&String, String)> =
-            paths.iter().filter_map(|p| std::fs::read_to_string(src.join(p)).ok().map(|t| (p, t))).collect();
-        let parsed: Vec<(Lesson, String)> =
-            parallel(&texts, |(p, text)| crate::lesson::parse(p, text).ok().map(|l| (l, text.clone()))).into_iter().flatten().collect();
-        for (lesson, text) in parsed {
-            loaded.push(Loaded { lesson, text, kb: kb.clone(), root: src.to_path_buf() });
-        }
-    }
+/// `search_with` that also reads the folders of other projects, in the same pass, and fills
+/// `Results::elsewhere` from the one ranking they share with the hits.
+#[allow(clippy::too_many_arguments)]
+pub fn search_apart(root: &Path, extras: &[Extra], place: &Place, facts: &Facts, mode: &Mode, opts: &Options) -> Result<Results> {
+    let folders = scope(place, opts.all);
+    let in_scope = |p: &str| folders.as_ref().is_none_or(|f| f.iter().any(|x| p.starts_with(x.as_str())));
+    let loaded = read(&sources(root, extras), &|_| true)?;
+    // The hits are ranked over the scoped lessons alone, as `search_with` ranks them: over every folder,
+    // a strong lesson of another project would change the corpus and cut weaker hits below the relative score.
+    let scoped: Vec<usize> = (0..loaded.len()).filter(|&i| in_scope(&loaded[i].lesson.path)).collect();
+    let hits = order(root, &loaded, &scoped, place, mode, opts)?;
+    let all: Vec<usize> = (0..loaded.len()).collect();
+    let elsewhere = apart(&order(root, &loaded, &all, place, mode, opts)?, &loaded, place, facts);
+    let mut out = finish(root, &loaded, hits, place, facts, opts)?;
+    out.elsewhere = elsewhere;
+    Ok(out)
+}
+
+/// The lessons at `current` ranked, or matched line by line, by `mode`.
+fn order(root: &Path, loaded: &[Loaded], current: &[usize], place: &Place, mode: &Mode, opts: &Options) -> Result<Vec<Hit>> {
     let current: Vec<usize> =
-        (0..loaded.len()).filter(|&i| opts.every_status || loaded[i].lesson.frontmatter.status.is_current()).collect();
+        current.iter().copied().filter(|&i| opts.every_status || loaded[i].lesson.frontmatter.status.is_current()).collect();
     let lessons: Vec<&Lesson> = current.iter().map(|&i| &loaded[i].lesson).collect();
     let ids: Vec<String> = current.iter().map(|&i| qualified(loaded[i].kb.as_deref(), &loaded[i].lesson.frontmatter.id)).collect();
-
     let counts = crate::usage::counts(root);
-    let today = crate::lesson::today_utc();
-    let ordered: Vec<Hit> = match mode {
-        Mode::Ranked(q) => rank(&lessons, &ids, place, q, &counts, today)
+    Ok(match mode {
+        Mode::Ranked(q) => rank(&lessons, &ids, place, q, &counts, crate::lesson::today_utc())
             .into_iter()
             .map(|(i, s)| {
                 let d = &loaded[current[i]];
@@ -541,9 +582,16 @@ pub fn search_with(root: &Path, extras: &[Extra], place: &Place, facts: &Facts, 
             found.sort_by(|a, b| scope_order(&a.path, place).cmp(&scope_order(&b.path, place)).then(a.title.cmp(&b.title)));
             found
         }
-    };
+    })
+}
 
+/// Gives every hit of `ordered` what applies here and its tier, runs the probes of the top ones and
+/// keeps the first `opts.limit` that apply.
+fn finish(root: &Path, loaded: &[Loaded], ordered: Vec<Hit>, place: &Place, facts: &Facts, opts: &Options) -> Result<Results> {
+    let counts = crate::usage::counts(root);
+    let today = crate::lesson::today_utc();
     let by_id: HashMap<String, &Loaded> = loaded.iter().map(|d| (qualified(d.kb.as_deref(), &d.lesson.frontmatter.id), d)).collect();
+
     let evaluated: Vec<(Hit, crate::conditions::Applies)> = ordered
         .into_iter()
         .map(|mut h| {
@@ -595,6 +643,35 @@ pub fn search_with(root: &Path, extras: &[Extra], place: &Place, facts: &Facts, 
         out.hits.push(h);
     }
     Ok(out)
+}
+
+/// Up to `ELSEWHERE_MAX` lessons of another project folder that rank in the top `ELSEWHERE_TOP` of
+/// `query` over every folder, apart from the scoped search and never pushed by a hook. A lesson in
+/// another project may be the same claim here, and finding it is the first step of widening it.
+fn apart(ordered: &[Hit], loaded: &[Loaded], place: &Place, facts: &Facts) -> Vec<Hit> {
+    // Widening needs a second project, and a lesson of an extra knowledge base is never widened.
+    if place.project.is_none() {
+        return vec![];
+    }
+    let scoped = scope(place, false).unwrap_or_default();
+    let inside = |p: &str| scoped.iter().any(|f| p.starts_with(f.as_str()));
+    let by_id: HashMap<&str, &Loaded> = loaded.iter().map(|d| (d.lesson.frontmatter.id.as_str(), d)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for h in ordered.iter().take(ELSEWHERE_TOP) {
+        if inside(&h.path) || !h.path.starts_with("projects/") || h.id.contains(':') || !seen.insert(h.id.clone()) {
+            continue;
+        }
+        let mut h = h.clone();
+        if let Some(d) = by_id.get(h.id.as_str()) {
+            h.applies = evaluate(&d.lesson.frontmatter.when, facts).result;
+        }
+        out.push(h);
+        if out.len() == ELSEWHERE_MAX {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
